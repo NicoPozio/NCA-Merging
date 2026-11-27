@@ -221,7 +221,8 @@ def main(argv=None):
     if rule_rows:
         print("\nverdicts over the pairs (one tick): how many (rule, partner) cases fall in each")
         for k in args.methods:
-            sel = [r for r in rule_rows if r["method"] == k and r["set"] != "joint_full"]
+            #sel = [r for r in rule_rows if r["method"] == k and r["set"] != "joint_full"]
+            sel = [r for r in rule_rows if r["method"] == k and r["set"].count("+") == 1]
             counts = {v: sum(r["verdict"] == v for r in sel) for v in ("works", "method", "leak", "both", "n/a")}
             print(f"  {k:6s} " + "  ".join(f"{v} {c}" for v, c in counts.items()))
         for k in args.methods:
@@ -235,7 +236,8 @@ def main(argv=None):
                            ("lret_M", f"M, merge ({k})")):
             m = np.full((8, 8), np.nan)
             for r in rule_rows:
-                if r["method"] == k and r["set"] != "joint_full" and "+" in r["set"]:
+                if r["method"] == k and r["set"].count("+") == 1:                    
+                #if r["method"] == k and r["set"] != "joint_full" and "+" in r["set"]:
                     m[RULES.index(r["rule"]), RULES.index(r["partner"])] = r[key]
             panels[label] = m
         if any(np.isfinite(m).any() for m in panels.values()):
