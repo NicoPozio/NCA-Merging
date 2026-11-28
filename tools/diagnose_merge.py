@@ -12,7 +12,9 @@ exactly those rules are active, with:
 - O_<method>, the same with the weight the merge uses (alpha, or lam for ties), so that
   M - O_<method> is only what the nonlinearity of the network costs, and O - O_<method> what the
   smaller scale costs;
-- the base and every specialist alone, the two ends of the scale.
+- the base and every specialist alone, the two ends of the scale;
+- with --masked, also Om, the masked oracle: every specialist acts only where its rule acts in the
+  simulator. Not a method, the ceiling of perfectly local specialists.
 
 The cells are split as in nca_models.diagnosis (only_Ti, overlap, none). On the cells of rule i
 alone the error of each model is turned into a log retention, as in tools.merge:
@@ -47,7 +49,7 @@ from nca_models.diagnosis import diagnose_split, window_mse
 from nca_models.evaluate import ensure_split, open_split
 from nca_models.merging import dataset_for, load_specialists, merge, task_vectors
 from nca_models.model import load_nca
-from nca_models.oracle import Oracle
+from nca_models.oracle import MaskedOracle, Oracle
 from tools.figures import INK, INK_2
 from tools.merge import parse_sets
 from tools.merge_report import DIVERGING, load_summary
@@ -145,6 +147,7 @@ def main(argv=None):
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--splits-dir", default="data/splits")
     ap.add_argument("--out", default="results/diagnosis")
+    ap.add_argument("--masked", action="store_true", help="add the masked oracle Om")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args(argv)
 
@@ -169,6 +172,9 @@ def main(argv=None):
         models = {"base": base, **{f"spec_{r}": specs[r] for r in rules},
                   "O": Oracle(base, {r: specs[r] for r in rules}, 1.0)}
         pairs = [("base", "G"), ("O", "G")] + [(f"spec_{r}", "G") for r in rules]
+        if args.masked:
+            models["Om"] = MaskedOracle(base, {r: specs[r] for r in rules}, 1.0)
+            pairs.append(("Om", "G"))
         for k, row in chosen.items():
             models[f"M_{k}"] = merge(base, {r: taus[r] for r in rules}, row["method"], **row["hp"])
             pairs += [(f"M_{k}", "G"), (f"M_{k}", "O")]
@@ -185,6 +191,15 @@ def main(argv=None):
                              "cells": float(acc[mode][(a, b)][mask]["cnt"].sum())})
 
         print(f"\n{ds}  (one tick from the true state; rollout in diagnosis_errors.csv)")
+        if args.masked:
+            line = []
+            for r in rules:
+                mask = f"only_{r}"
+                lp = lambda a, mode: log_position(mse[(mode, "base", "G", mask)], mse[(mode, a, "G", mask)],
+                                                  mse[(mode, f"spec_{r}", "G", mask)])
+                line.append(f"{r} O {lp('O', 'one_step'):.2f} Om {lp('Om', 'one_step'):.2f} "
+                            f"(rollout {lp('O', 'rollout'):.2f} / {lp('Om', 'rollout'):.2f})")
+            print("  log retention of the ideal merge O and of the masked one Om:\n    " + "\n    ".join(line))
         for k, row in chosen.items():
             ok = f"O_{k}" if f"O_{k}" in models else "O"
             print(f"  {k} {row['setting']}")
@@ -210,6 +225,10 @@ def main(argv=None):
                         "M_minus_O": mo, "M_minus_Ok": mok, "O_minus_G": o, "verdict": v,
                         "rollout_lret_O": log_position(rb, g("O", mode="rollout"), rs),
                         "rollout_lret_M": log_position(rb, g(f"M_{k}", mode="rollout"), rs)})
+                    if args.masked:
+                        rule_rows[-1].update({
+                            "Om_minus_G": g("Om"), "lret_Om": log_position(b_, g("Om"), s_),
+                            "rollout_lret_Om": log_position(rb, g("Om", mode="rollout"), rs)})
 
     for name, rows in (("diagnosis_errors.csv", err_rows), ("diagnosis_rules.csv", rule_rows)):
         if rows:
@@ -221,7 +240,6 @@ def main(argv=None):
     if rule_rows:
         print("\nverdicts over the pairs (one tick): how many (rule, partner) cases fall in each")
         for k in args.methods:
-            #sel = [r for r in rule_rows if r["method"] == k and r["set"] != "joint_full"]
             sel = [r for r in rule_rows if r["method"] == k and r["set"].count("+") == 1]
             counts = {v: sum(r["verdict"] == v for r in sel) for v in ("works", "method", "leak", "both", "n/a")}
             print(f"  {k:6s} " + "  ".join(f"{v} {c}" for v, c in counts.items()))
@@ -236,8 +254,7 @@ def main(argv=None):
                            ("lret_M", f"M, merge ({k})")):
             m = np.full((8, 8), np.nan)
             for r in rule_rows:
-                if r["method"] == k and r["set"].count("+") == 1:                    
-                #if r["method"] == k and r["set"] != "joint_full" and "+" in r["set"]:
+                if r["method"] == k and r["set"].count("+") == 1:
                     m[RULES.index(r["rule"]), RULES.index(r["partner"])] = r[key]
             panels[label] = m
         if any(np.isfinite(m).any() for m in panels.values()):

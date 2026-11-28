@@ -10,7 +10,7 @@ from nca_models.diagnosis import diagnose_split, masks_for, window_mse
 from nca_models.evaluate import open_split
 from nca_models.merging import merge, task_vectors
 from nca_models.model import NCA, save_nca
-from nca_models.oracle import Oracle
+from nca_models.oracle import MaskedOracle, Oracle
 from nca_models.train import TrainConfig
 from nca_sandbox.config import RULE_IDS
 from nca_sandbox.dataset import save_split
@@ -52,6 +52,24 @@ def test_oracle_limits():
     with torch.no_grad():
         assert torch.allclose(Oracle(base, {"T1": spec}, 1.0)(x), spec(x), atol=1e-6)
         assert torch.allclose(Oracle(base, {"T1": spec}, 0.0)(x), base(x), atol=1e-6)
+
+
+def test_masked_oracle_limits():
+    # support everywhere = the plain oracle, support nowhere = the base
+    base = _noisy(NCA(), 9)
+    specs = {"T1": _noisy(base, 1), "T3": _noisy(base, 3)}
+    x = _state()
+    om = MaskedOracle(base, specs, 1.0)
+    with torch.no_grad():
+        om.support = torch.ones(2, 8, SIZE, SIZE, dtype=torch.bool)
+        assert torch.allclose(om(x), Oracle(base, specs, 1.0)(x), atol=1e-6)
+        om.support = torch.zeros(2, 8, SIZE, SIZE, dtype=torch.bool)
+        assert torch.allclose(om(x), base(x), atol=1e-6)
+        # only T1 on the left half: there O with T1 alone, on the right the base
+        om.support[:, RULE_IDS["T1"], :, : SIZE // 2] = True
+        out, only_t1 = om(x), Oracle(base, {"T1": specs["T1"]}, 1.0)(x)
+        assert torch.allclose(out[..., : SIZE // 2], only_t1[..., : SIZE // 2], atol=1e-6)
+        assert torch.allclose(out[..., SIZE // 2:], base(x)[..., SIZE // 2:], atol=1e-6)
 
 
 def test_oracle_equals_merge_when_only_last_layer_changes():
@@ -122,13 +140,14 @@ def test_cli_end_to_end():
         rows = diagnose_main(common + ["--summary", f"{tmp}/runs_merges/merge_summary.csv", "--select-steps",
                                        str(STEPS), "--select-n", "4", "--sets", "T1+T2", "--steps", str(STEPS),
                                        "--n", "4", "--splits-dir", str(splits), "--out", f"{tmp}/diag",
-                                       "--device", "cpu"])
+                                       "--masked", "--device", "cpu"])
         assert {(r["rule"], r["method"]) for r in rows} == {("T1", "ta"), ("T2", "ta"), ("T1", "tsv"), ("T2", "tsv")}
         assert all(r["verdict"] in ("works", "method", "leak", "both", "n/a") for r in rows)
+        assert all("lret_Om" in r and "rollout_lret_Om" in r for r in rows)
         with open(Path(tmp, "diag/diagnosis_errors.csv")) as f:
             errs = list(csv.DictReader(f))
         assert {e["mode"] for e in errs} == {"one_step", "rollout"}
-        assert {"M_ta", "O_ta", "O"} <= {e["a"] for e in errs} | {e["b"] for e in errs}
+        assert {"M_ta", "O_ta", "O", "Om"} <= {e["a"] for e in errs} | {e["b"] for e in errs}
 
 
 if __name__ == "__main__":

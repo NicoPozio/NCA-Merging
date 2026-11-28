@@ -14,6 +14,8 @@ can be rolled out and evaluated with the same code.
 
 import torch.nn as nn
 
+from nca_sandbox.config import RULE_IDS
+
 from .model import NCA
 
 
@@ -37,3 +39,31 @@ class Oracle(nn.Module):
     # the same tick as an NCA: only delta changes
     forward = NCA.forward
     rollout = NCA.rollout
+
+
+class MaskedOracle(Oracle):
+    """O where every specialist acts only on the cells where its rule acts in the simulator, and
+    the base everywhere else:
+
+        delta(s) = delta_base(s) + sum_i c_i * support_i * (delta_i(s) - delta_base(s))
+
+    It is not a method, since it reads the true support, but the ceiling of a merge of perfectly
+    local specialists: if it works where O fails, what O lacks is only locality. The support of the
+    tick, (B, 8, H, W) bool, is set in self.support before every call (needs_support tells the
+    diagnosis to do it)."""
+
+    needs_support = True
+
+    def __init__(self, base, specialists, coef=1.0):
+        super().__init__(base, specialists, coef)
+        self.support = None
+
+    def delta(self, s):
+        if self.support is None:
+            raise RuntimeError("set MaskedOracle.support before calling it")
+        d0 = self.base.delta(s)
+        out = d0
+        for rule, spec in self.specs.items():
+            m = self.support[:, RULE_IDS[rule]].unsqueeze(1).to(d0.dtype)
+            out = out + self.coef[rule] * m * (spec.delta(s) - d0)
+        return out

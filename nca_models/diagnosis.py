@@ -15,6 +15,10 @@ The error is split by cells, with the support mask of the simulator at that tick
 - overlap: cells where two or more active rules act in the same tick, the only place where the
   truth can stop being a sum (priorities, clipping);
 - none: cells where no rule acts, the base dynamics.
+
+Models with needs_support = True (the masked oracle) get the support of the tick before each step:
+in one_step the support of the simulator from the true state, in rollout the support the simulator
+would have from the model's own state.
 """
 
 import torch
@@ -73,10 +77,17 @@ def diagnose_split(models, split, rules, pairs, steps=64, n=64, chunk=32, modes=
             g_next, info = sim.step(g, active, m_t, diagnostics=True)
             masks = masks_for(info.support, active, rules)
             if "one_step" in modes:
+                for mdl in models.values():
+                    if getattr(mdl, "needs_support", False):
+                        mdl.support = info.support & active[:, :, None, None]
                 states = {name: mdl(g, m_t) for name, mdl in models.items()}
                 states["G"] = g_next
                 add("one_step", t, states, masks)
             if "rollout" in modes:
+                for name, mdl in models.items():
+                    if getattr(mdl, "needs_support", False):
+                        own_info = sim.step(own[name], active, m_t, diagnostics=True)[1]
+                        mdl.support = own_info.support & active[:, :, None, None]
                 own = {name: models[name](own[name], m_t) for name in models}
                 add("rollout", t, {**own, "G": g_next}, masks)
             g = g_next
