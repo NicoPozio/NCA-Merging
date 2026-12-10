@@ -45,9 +45,10 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 
+from nca_models.calibration import collect_cells
 from nca_models.diagnosis import diagnose_split, window_mse
 from nca_models.evaluate import ensure_split, open_split
-from nca_models.merging import dataset_for, load_specialists, merge, task_vectors
+from nca_models.merging import NEEDS_CELLS, dataset_for, load_specialists, merge, task_vectors
 from nca_models.model import load_nca
 from nca_models.oracle import MaskedOracle, Oracle
 from tools.figures import INK, INK_2
@@ -158,6 +159,7 @@ def main(argv=None):
                                                      args.device).items()}
     taus = task_vectors(base, specs)
     size = base_meta["train_cfg"]["size"]
+    cells = collect_cells(base, needed, size=size, device=args.device) if set(args.methods) & set(NEEDS_CELLS) else None
     best = pick_best(load_summary(args.summary, args.select_split, args.select_steps, args.select_n))
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -176,7 +178,8 @@ def main(argv=None):
             models["Om"] = MaskedOracle(base, {r: specs[r] for r in rules}, 1.0)
             pairs.append(("Om", "G"))
         for k, row in chosen.items():
-            models[f"M_{k}"] = merge(base, {r: taus[r] for r in rules}, row["method"], **row["hp"])
+            models[f"M_{k}"] = merge(base, {r: taus[r] for r in rules}, row["method"], cells=cells,
+                                      **row["hp"])
             pairs += [(f"M_{k}", "G"), (f"M_{k}", "O")]
             scale = scale_for(row, len(rules))
             if scale is not None and abs(scale - 1.0) > 1e-9:

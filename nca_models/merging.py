@@ -27,6 +27,8 @@ import copy
 import torch
 
 from .model import load_nca, save_nca
+from .permutation import match_neurons, permute
+from .regmean import merge_regmean, merge_regmean_sup
 
 
 def state(model):
@@ -132,13 +134,30 @@ def merge_tsv(base_sd, taus, alpha=1.0, keep=None):
     return out
 
 
-MERGERS = {"average": merge_average, "ta": merge_ta, "ties": merge_ties, "dare": merge_dare, "tsv": merge_tsv}
+def merge_rebasin(base_sd, taus, alpha=1.0):
+    """Task arithmetic after matching the neurons of every specialist with those of the base."""
+    aligned = {}
+    for rule, tv in taus.items():
+        spec = {k: base_sd[k] + tv[k] for k in base_sd}
+        spec = permute(spec, match_neurons(base_sd, spec))
+        aligned[rule] = {k: spec[k] - base_sd[k] for k in base_sd}
+    return merge_ta(base_sd, aligned, alpha)
 
 
-def merge(base_model, taus, method, **hp):
-    """A new model with the merged weights (the base model is not touched)."""
+MERGERS = {"average": merge_average, "ta": merge_ta, "ties": merge_ties, "dare": merge_dare, "tsv": merge_tsv,
+           "rebasin": merge_rebasin, "regmean": merge_regmean, "regmean_sup": merge_regmean_sup}
+NEEDS_CELLS = ("regmean", "regmean_sup")
+
+
+def merge(base_model, taus, method, cells=None, **hp):
+    """A new model with the merged weights (the base model is not touched).
+    cells: {rule: RuleCells} from nca_models.calibration, only for the methods in NEEDS_CELLS."""
     if method not in MERGERS:
         raise ValueError(f"unknown method {method}: choose from {sorted(MERGERS)}")
+    if method in NEEDS_CELLS:
+        if cells is None:
+            raise ValueError(f"{method} needs the cells of nca_models.calibration.collect_cells")
+        hp = {**hp, "cells": cells, "act": base_model.cfg.act}
     merged = copy.deepcopy(base_model)
     merged.load_state_dict(MERGERS[method](state(base_model), taus, **hp))
     return merged

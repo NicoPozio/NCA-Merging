@@ -40,8 +40,7 @@ DIVERGING = LinearSegmentedColormap.from_list(
     "diverging", ["#b3261e", "#e34948", "#f4a7a1", "#f2f1ee", "#9ec5f4", "#3987e5", "#184f95"])
 PREDICTORS = ("cos", "sub_left_W2", "sti_paper_W2", "grad_cos", "igrad_cos", "grad_cos_base", "cross_leak",
               "support_overlap", "channel_cos", "cowrite")
-METHOD_ORDER = ("average", "ta", "ties", "dare", "tsv")
-
+METHOD_ORDER = ("average", "ta", "ties", "dare", "tsv", "rebasin", "regmean", "regmean_sup")
 
 def _num(x):
     try:
@@ -132,7 +131,7 @@ def _scale_lines(ax, rows, metric, colors):
 
 
 def plot_scale_all(rows, out):
-    sel = [r for r in rows if r["set"] == "joint_full"]
+    sel = [r for r in rows if r["set"] == "joint_full" and math.isfinite(r["scale"])]
     if not sel:
         return None
     colors = series_colors(sel)

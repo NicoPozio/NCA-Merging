@@ -41,9 +41,10 @@ from pathlib import Path
 
 import torch
 
+from nca_models.calibration import collect_cells
 from nca_models.evaluate import evaluate_checkpoint, window_mean
 from nca_models.merging import (
-    MERGERS, dataset_for, hp_tag, load_specialists, merge, save_merge, state, task_vectors,
+    MERGERS, NEEDS_CELLS, dataset_for, hp_tag, load_specialists, merge, save_merge, state, task_vectors,
 )
 from nca_models.model import load_nca
 
@@ -69,12 +70,16 @@ def settings(methods, args):
     for m in methods:
         if m not in MERGERS:
             raise ValueError(f"unknown method {m}: choose from {sorted(MERGERS)}")
-        if m in ("ta", "tsv"):
+        if m in ("ta", "tsv", "rebasin"):
             out += [(m, {"alpha": a}) for a in args.alphas]
         elif m == "ties":
             out += [(m, {"k": k, "lam": lam}) for k in args.ties_k for lam in args.lams]
         elif m == "dare":
             out += [(m, {"p": p, "alpha": a}) for p in args.dare_p for a in args.dare_alphas]
+        elif m == "regmean":
+            out += [(m, {"ridge": r}) for r in args.ridges]
+        elif m == "regmean_sup":
+            out += [(m, {"base_weight": b, "ridge": r}) for b in args.base_weights for r in args.ridges]
         else:
             out.append((m, {}))
     return out
@@ -158,6 +163,9 @@ def main(argv=None):
     ap.add_argument("--lams", nargs="+", type=float, default=[0.3, 0.5, 0.7, 1.0], help="ties: scaling")
     ap.add_argument("--dare-p", nargs="+", type=float, default=[0.1, 0.3], help="dare: share dropped")
     ap.add_argument("--dare-alphas", nargs="+", type=float, default=[0.2, 0.3, 0.5], help="dare: ta after the drop")
+    ap.add_argument("--ridges", nargs="+", type=float, default=[1e-3, 1e-2, 1e-1], help="regmean: pull to the base")
+    ap.add_argument("--base-weights", nargs="+", type=float, default=[1.0, 10.0],
+                    help="regmean_sup: weight of the base on the cells where no rule acts")    
     ap.add_argument("--out", default="runs_merges")
     ap.add_argument("--split", default="val", choices=("val", "test"))
     ap.add_argument("--steps", type=int, default=64)
@@ -172,6 +180,9 @@ def main(argv=None):
     base, base_meta = load_nca(args.base, args.device)
     specs = load_specialists(Path(args.specialists), needed, args.seed, args.which, args.device)
     taus = task_vectors(base, {r: m for r, (m, _) in specs.items()})
+    cells = None
+    if any(m in NEEDS_CELLS for m in args.methods):
+        cells = collect_cells(base, needed, size=base_meta["train_cfg"]["size"], device=args.device)
     kw = dict(split=args.split, steps=args.steps, n=args.n, splits_dir=args.splits_dir,
               records_dir=args.records_dir, device=args.device)
     rule_err = lambda rec: window_mean(rec, "mse_rule", 1, args.steps)
@@ -192,7 +203,7 @@ def main(argv=None):
 
         for method, hp in settings(args.methods, args):
             tag = hp_tag(method, hp)
-            model = merge(base, {r: taus[r] for r in rules}, method, **hp)
+            model = merge(base, {r: taus[r] for r in rules}, method, cells=cells, **hp)
             path = out / "merges" / f"{tag}__{ds}.pt"
             path.parent.mkdir(parents=True, exist_ok=True)
             if not same_weights(path, model):
