@@ -155,7 +155,7 @@ def plot_scale_all(rows, out):
 
 
 def plot_scale_pairs(rows, out):
-    sel = [r for r in rows if r["set"] != "joint_full" and len(r["rules"]) == 2]
+    sel = [r for r in rows if r["set"] != "joint_full" and len(r["rules"]) == 2 and math.isfinite(r["scale"])]
     if not sel:
         return None
     colors = series_colors(sel)
