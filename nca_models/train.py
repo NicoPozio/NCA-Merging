@@ -5,6 +5,9 @@ gradient flowing through the whole window. Curriculum on the window length (8 ->
 noise on the starting state, and transition training: part of the windows start from the NCA's
 own rollout, so the network learns to correct its errors (Richardson et al.).
 
+Specialists can also pay a penalty on what they change where their rule does not act
+(locality, see nca_models.locality), so that their merge does not add up small leaks.
+
 Long runs can be split across sessions: every checkpoint_every iterations the full training state
 goes to out_resume.pt, and calling train again with the same settings continues from there.
 """
@@ -21,6 +24,7 @@ from nca_sandbox.config import WX
 from nca_sandbox.dataset import GeneratorConfig, SandboxGenerator
 
 from .data import WindowPool
+from .locality import LocalityPool, leak
 from .model import NCA, NCAConfig, load_nca, save_nca
 
 CONTINUOUS_SLICE = slice(8, WX)     # W .. S: noise goes only on continuous channels, never on materials
@@ -49,6 +53,8 @@ class TrainConfig:
     support_share: float = 0.3          # share of the loss on cells where an active rule acts (0 = plain MSE)
     support_max_weight: float = 200.0
     support_sampling: float = 0.5       # share of windows drawn where the rules act the most
+    locality: float = 0.0               # weight of the penalty outside the support (specialists only, 0 = off)
+    locality_base: str = ""             # base whose update is the target outside the support
     size: int = 32
     val_scenes: int = 64
     val_ticks: int = 64
@@ -88,7 +94,7 @@ def make_val_set(cfg: TrainConfig, gen_cfg: GeneratorConfig):
 
 
 @torch.no_grad()
-def evaluate(model, val, support_share=0.0):
+def evaluate(model, val, support_share=0.0, loc_val=None, locality=0.0):
     """Free rollout of the NCA over the whole validation horizon, compared with the simulator.
 
     val_mse_rule is the error on the cells where an active rule acts: for ice or lava they are well
@@ -104,6 +110,9 @@ def evaluate(model, val, support_share=0.0):
         sup = (val.support & val.active[:, None, :, None, None]).any(2).unsqueeze(2)
         out["val_mse_rule"] = float((sq * sup).sum() / (sup.sum() * sq.shape[2]).clamp(min=1))
         out["val_score"] = (1 - support_share) * out["val_mse"] + support_share * out["val_mse_rule"]
+    if loc_val is not None:
+        out["val_leak"] = float(leak(model, *loc_val))
+        out["val_score"] += locality * out["val_leak"]
     model.train()
     return out
 
@@ -131,6 +140,8 @@ def _comparable(cfg: TrainConfig):
     # the device may change between sessions without changing the run
     d = asdict(cfg)
     d.pop("device")
+    # the base may sit in another folder in another session
+    d["locality_base"] = Path(d["locality_base"]).name
     return d
 
 
@@ -158,6 +169,14 @@ def train(cfg: TrainConfig, init="random", model_cfg: NCAConfig = None, gen_cfg:
                       support_share=cfg.support_share, support_max_weight=cfg.support_max_weight,
                       support_sampling=cfg.support_sampling)
     val = make_val_set(cfg, gen_cfg)
+    loc_pool = loc_val = None
+    if cfg.locality > 0:
+        if not cfg.locality_base:
+            raise ValueError("locality > 0 needs locality_base, the checkpoint of the base")
+        base, _ = load_nca(cfg.locality_base, cfg.device)
+        base.requires_grad_(False)
+        loc_pool = LocalityPool(cfg.rules, base, gen_cfg, cfg.device, seed=20_000 + cfg.seed, size=cfg.size)
+        loc_val = LocalityPool(cfg.rules, base, gen_cfg, cfg.device, seed=30_000 + cfg.seed, size=cfg.size).all()
     g = torch.Generator(device=cfg.device)
     g.manual_seed(cfg.seed + 7)
 
@@ -211,6 +230,10 @@ def train(cfg: TrainConfig, init="random", model_cfg: NCAConfig = None, gen_cfg:
 
         pred = model.rollout(start, k, masks)[:, 1:]
         loss = masked_mse(pred, target, weights)
+        leak_value = None
+        if loc_pool is not None:
+            leak_value = leak(model, *loc_pool.sample(cfg.batch))
+            loss = loss + cfg.locality * leak_value
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(params, cfg.grad_clip)
@@ -219,14 +242,17 @@ def train(cfg: TrainConfig, init="random", model_cfg: NCAConfig = None, gen_cfg:
 
         if it % cfg.refresh_every == 0:
             pool.refresh(cfg.pool_refresh)
+            if loc_pool is not None:
+                loc_pool.refresh(max(1, cfg.pool_refresh // 4))
         if it % cfg.eval_every == 0 or it == cfg.iters:
-            metrics = evaluate(model, val, cfg.support_share)
+            metrics = evaluate(model, val, cfg.support_share, loc_val, cfg.locality)
             row = {"iter": it, "k": k, "loss": loss.item(), "lr": sched.get_last_lr()[0],
+                   **({"leak": leak_value.item()} if leak_value is not None else {}),
                    "time": round(time.time() - t_start, 1), **metrics}
             result.history.append(row)
             log(" ".join(f"{a}={b:.3g}" if isinstance(b, float) else f"{a}={b}" for a, b in row.items()))
             if out is not None and metrics["val_score"] < result.best_val:
-                result.best_val = metrics["val_score"]            
+                result.best_val = metrics["val_score"]
                 save_nca(Path(f"{out}_best.pt"), model, history=result.history, **meta)
         result.iteration = it
         if rpath is not None and it < cfg.iters:
