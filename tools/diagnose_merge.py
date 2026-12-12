@@ -53,24 +53,26 @@ from nca_models.model import load_nca
 from nca_models.oracle import MaskedOracle, Oracle
 from tools.figures import INK, INK_2
 from tools.merge import parse_sets
-from tools.merge_report import DIVERGING, load_summary
+from tools.merge_report import DIVERGING, keeps_map, load_summary
 
 RULES = tuple(f"T{i}" for i in range(1, 9))
 MODES = ("one_step", "rollout")
 
 
-def pick_best(rows):
+def pick_best(rows, guard=True):
     """Best setting per (set, method): highest mean log retention, or lowest error on the set's
-    rules when the log retention is undefined for every setting (no specialist beats the base)."""
+    rules when the log retention is undefined for every setting (no specialist beats the base).
+    With the guard the settings that do not make the whole map worse than the base come first, as in
+    tools.merge_report; when a set has none, its best setting is taken anyway, so that its oracles
+    are still diagnosed (main says so)."""
     out = {}
     for r in rows:
         k = (r["set"], r["method"])
         lr = r.get("lret_mean", float("nan"))
-        score = (1, lr) if math.isfinite(lr) else (0, -r.get("comb_rule", float("inf")))
+        score = (keeps_map(r) or not guard,) + ((1, lr) if math.isfinite(lr) else (0, -r.get("comb_rule", float("inf"))))
         if k not in out or score > out[k][0]:
             out[k] = (score, r)
     return {k: r for k, (_, r) in out.items()}
-
 
 def log_position(base_err, err, spec_err):
     """log(base / err) / log(base / spec): 1 = as the specialist, 0 = as the base."""
@@ -149,6 +151,8 @@ def main(argv=None):
     ap.add_argument("--splits-dir", default="data/splits")
     ap.add_argument("--out", default="results/diagnosis")
     ap.add_argument("--masked", action="store_true", help="add the masked oracle Om")
+    ap.add_argument("--allow-worse-map", action="store_true",
+                    help="pick the best setting even if it makes the whole map worse than the base")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args(argv)
 
@@ -160,7 +164,8 @@ def main(argv=None):
     taus = task_vectors(base, specs)
     size = base_meta["train_cfg"]["size"]
     cells = collect_cells(base, needed, size=size, device=args.device) if set(args.methods) & set(NEEDS_CELLS) else None
-    best = pick_best(load_summary(args.summary, args.select_split, args.select_steps, args.select_n))
+    best = pick_best(load_summary(args.summary, args.select_split, args.select_steps, args.select_n),
+                     guard=not args.allow_worse_map)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -168,6 +173,9 @@ def main(argv=None):
     for rules in sets:
         ds = dataset_for(rules)
         chosen = {k: best[(ds, k)] for k in args.methods if (ds, k) in best}
+        worse = [k for k, r in chosen.items() if not keeps_map(r)]
+        if worse and not args.allow_worse_map:
+            print(f"{ds}: no setting of {worse} keeps the whole map at the base level, the best one is used anyway")
         if not chosen:
             print(f"{ds}: no merge of {args.methods} in the summary, skipped")
             continue

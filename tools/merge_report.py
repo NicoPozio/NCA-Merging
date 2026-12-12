@@ -4,7 +4,9 @@
         --pairs results/mergeability/runs2_best_pairs.csv --out results/merges
 
 Writes to --out:
-- best_settings.csv / .md: the best setting of every method for every set, by mean log retention;
+- best_settings.csv / .md: the best setting of every method for every set, by mean log retention,
+  among the settings that do not make the whole map worse than the base (all_ratio = error on
+  every cell of the merge over that of the base, at most 1); --allow-worse-map drops this rule;
 - scale_all.png: the merge of all 8 rules against the scaling coefficient (alpha, or lam for
   ties), gap closed towards joint_full and mean log retention, one line per method;
 - scale_pairs.png: the same for the 28 pairs, mean log retention, one panel per pair;
@@ -64,6 +66,7 @@ def load_summary(path, split, steps, n):
                     r[k] = _num(v)
             if r["method"] == "average":
                 r["scale"] = 1 / len(rules)
+            r["all_ratio"] = r["comb_all"] / r["base_all"] if r.get("base_all", 0) > 0 else float("nan")
             rows.append(r)
     return rows
 
@@ -90,11 +93,28 @@ def series_colors(rows):
     return dict(zip(names, PALETTE))
 
 
-def best_per(rows, key):
-    """Best row (highest mean log retention) for every value of key(row)."""
+MAP_GUARD = True
+
+
+def keeps_map(r):
+    """The merge is no worse than the base on every cell of the scenes. The log retention only looks
+    at the cells where the rules act, so without this a merge that sets the rest of the map on fire
+    can win."""
+    a, b = r.get("comb_all", float("nan")), r.get("base_all", float("nan"))
+    return not (math.isfinite(a) and math.isfinite(b)) or a <= b
+
+
+def methods_all(rows):
+    return sorted({r["method"] for r in rows}, key=lambda m: METHOD_ORDER.index(m) if m in METHOD_ORDER else 99)
+
+
+def best_per(rows, key, guard=None):
+    """Best row (highest mean log retention) for every value of key(row), among the rows that keep
+    the map (unless the guard is off)."""
+    guard = MAP_GUARD if guard is None else guard
     out = {}
     for r in rows:
-        if not math.isfinite(r.get("lret_mean", float("nan"))):
+        if not math.isfinite(r.get("lret_mean", float("nan"))) or (guard and not keeps_map(r)):
             continue
         k = key(r)
         if k not in out or r["lret_mean"] > out[k]["lret_mean"]:
@@ -104,7 +124,8 @@ def best_per(rows, key):
 
 def write_best_settings(rows, out):
     best = best_per(rows, lambda r: (r["set"], r["method"]))
-    cols = ["set", "method", "setting", "lret_mean", "lret_min", "ret_mean", "comb_rule", "base_rule", "gap_closed"]
+    cols = ["set", "method", "setting", "lret_mean", "lret_min", "ret_mean", "comb_rule", "base_rule", "all_ratio",
+            "gap_closed"]
     table = [{c: best[k].get(c, "") for c in cols} for k in sorted(best, key=lambda k: (k[0] != "joint_full", k))]
     with open(out / "best_settings.csv", "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=cols)
@@ -276,8 +297,12 @@ def main(argv=None):
     ap.add_argument("--steps", type=int, default=64)
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--out", default="results/merges")
+    ap.add_argument("--allow-worse-map", action="store_true",
+                    help="pick the best setting even if it makes the whole map worse than the base")
     args = ap.parse_args(argv)
 
+    global MAP_GUARD
+    MAP_GUARD = not args.allow_worse_map
     rows = load_summary(args.summary, args.split, args.steps, args.n)
     if not rows:
         raise SystemExit(f"no merges with split={args.split}, steps={args.steps}, n={args.n} in {args.summary}")
@@ -291,6 +316,10 @@ def main(argv=None):
     for st in sets:
         print(f"{st:12s} " + " ".join(f"{best[(st, m)]['lret_mean']:8.2f}" if (st, m) in best else f"{'':>8s}"
                                       for m in methods))
+    if MAP_GUARD:
+        missing = sorted({(r["set"], r["method"]) for r in rows} - set(best))
+        print("\nsets where no setting keeps the whole map at the base level or better (blank above): "
+              + "  ".join(f"{m} {sum(1 for _, x in missing if x == m)}" for m in methods_all(rows)))
     print()
 
     saved = [plot_scale_all(rows, out), plot_scale_pairs(rows, out)]

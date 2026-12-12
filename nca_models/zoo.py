@@ -18,6 +18,9 @@ towards the cells where the rule acts), phase 2 (the rest) trains on rollouts at
 Rare rules (T4, T5) are not learned by rollout training alone. --phase1-iters 0 = rollout only.
 With --p1-from DIR phase 1 is not trained again but taken from DIR (same names), after checking that
 it was trained with the same settings: this is how a sweep on phase 2 reuses the earlier phase 1.
+With --locality L the specialists also pay L times the penalty on what they change where their
+rule does not act (nca_models.locality), in both phases. Give every value of L its own --out:
+the checkpoint names do not change, and an --out trained with another value is refused.
 """
 
 import argparse
@@ -32,6 +35,8 @@ from nca_sandbox.config import N_RULES
 
 from .model import NCAConfig
 from .train import TrainConfig, _comparable, resume_path, train
+
+DEFAULTS = _comparable(TrainConfig())
 
 RULE_NAMES = tuple(f"T{i + 1}" for i in range(N_RULES))
 GROUPS = ("base", "specialists", "scratch", "joint_single", "joint_full")
@@ -48,6 +53,10 @@ def _run(name, out_dir, cfg, init, model_cfg, trainable="all"):
     out = Path(out_dir) / name
     final = Path(f"{out}.pt")
     if final.exists() and not resume_path(out).exists():
+        done = torch.load(final, map_location="cpu", weights_only=False).get("train_cfg", {})
+        if done.get("locality", 0.0) != cfg.locality:
+            raise ValueError(f"{final} was trained with locality {done.get('locality', 0.0)}, not {cfg.locality}: "
+                             "use another --out")
         print(f"== {name}: already trained, skipped")
         return final
     print(f"\n== {name}: rules={cfg.rules} init={init} iters={cfg.iters} trainable={trainable}")
@@ -82,7 +91,9 @@ def _reuse_p1(path, one_tick, init, model_cfg, trainable):
         raise FileNotFoundError(f"{path} not found: --p1-from must point to the --out of an earlier run")
     ck = torch.load(path, map_location="cpu", weights_only=False)
     expected = _comparable(one_tick)
-    found = {k: v for k, v in ck["train_cfg"].items() if k != "device"}
+    # settings added after a checkpoint was written count with their default value
+    found = {**DEFAULTS, **{k: v for k, v in ck["train_cfg"].items() if k != "device"}}
+    found["locality_base"] = Path(found["locality_base"]).name
     diff = {k: (found.get(k), v) for k, v in expected.items() if found.get(k) != v}
     if Path(ck["init"]).name != Path(init).name:
         diff["init"] = (ck["init"], init)
@@ -128,6 +139,8 @@ def run_group(group, args):
                 if not init.exists():
                     raise FileNotFoundError(f"{init} not found: train the base first or pass --base")
                 tag = "_last" if args.trainable == "last" else ""
+                if args.locality > 0:
+                    cfg = replace(cfg, locality=args.locality, locality_base=str(init))
                 paths.append(_run_rules(f"specialists/{rule}{tag}{suffix}", args.out, cfg, str(init), model_cfg,
                                         args, args.trainable))
             else:
@@ -170,6 +183,8 @@ def main(argv=None):
     ap.add_argument("--base", default=None, help="base checkpoint (default: <out>/base/base_s<seed>.pt)")
     ap.add_argument("--trainable", default="all", choices=("all", "last"),
                     help="specialists only: 'last' trains W2, b2 (experiment E1)")
+    ap.add_argument("--locality", type=float, default=0.0,
+                    help="specialists only: weight of the penalty outside the support (0 = off)")
     ap.add_argument("--joint-init", default="base", choices=("base", "random"))
     ap.add_argument("--no-ambiguity-mask", action="store_true",
                     help="joint_single: keep the loss on cells where an inactive rule would act")
