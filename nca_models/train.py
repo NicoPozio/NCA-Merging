@@ -167,7 +167,7 @@ def train(cfg: TrainConfig, init="random", model_cfg: NCAConfig = None, gen_cfg:
     gen_cfg = gen_cfg or GeneratorConfig(size=cfg.size)
     if out is not None:
         Path(out).parent.mkdir(parents=True, exist_ok=True)
-    model = build_model(init, model_cfg or NCAConfig(), gen_cfg.sim, cfg.device, cfg.seed)
+    model = build_model(init, model_cfg or NCAConfig(), gen_cfg.sim, cfg.device, cfg.seed, cfg.linearized)
     model.set_trainable(trainable)
     params = [p for p in model.parameters() if p.requires_grad]
     opt = torch.optim.Adam(params, lr=cfg.lr)
