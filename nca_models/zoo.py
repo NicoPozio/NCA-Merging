@@ -54,9 +54,10 @@ def _run(name, out_dir, cfg, init, model_cfg, trainable="all"):
     final = Path(f"{out}.pt")
     if final.exists() and not resume_path(out).exists():
         done = torch.load(final, map_location="cpu", weights_only=False).get("train_cfg", {})
-        if done.get("locality", 0.0) != cfg.locality:
-            raise ValueError(f"{final} was trained with locality {done.get('locality', 0.0)}, not {cfg.locality}: "
-                             "use another --out")
+        for key in ("locality", "linearized"):
+            if done.get(key, DEFAULTS[key]) != getattr(cfg, key):
+                raise ValueError(f"{final} was trained with {key} {done.get(key, DEFAULTS[key])}, "
+                                 f"not {getattr(cfg, key)}: use another --out")
         print(f"== {name}: already trained, skipped")
         return final
     print(f"\n== {name}: rules={cfg.rules} init={init} iters={cfg.iters} trainable={trainable}")
@@ -141,6 +142,8 @@ def run_group(group, args):
                 tag = "_last" if args.trainable == "last" else ""
                 if args.locality > 0:
                     cfg = replace(cfg, locality=args.locality, locality_base=str(init))
+                if args.linearized:
+                    cfg = replace(cfg, linearized=True)
                 paths.append(_run_rules(f"specialists/{rule}{tag}{suffix}", args.out, cfg, str(init), model_cfg,
                                         args, args.trainable))
             else:
@@ -185,7 +188,10 @@ def main(argv=None):
                     help="specialists only: 'last' trains W2, b2 (experiment E1)")
     ap.add_argument("--locality", type=float, default=0.0,
                     help="specialists only: weight of the penalty outside the support (0 = off)")
+    ap.add_argument("--linearized", action="store_true",
+                    help="specialists only: train the first-order expansion of the base in its weights")
     ap.add_argument("--joint-init", default="base", choices=("base", "random"))
+
     ap.add_argument("--no-ambiguity-mask", action="store_true",
                     help="joint_single: keep the loss on cells where an inactive rule would act")
     ap.add_argument("--time-limit", type=float, default=None,

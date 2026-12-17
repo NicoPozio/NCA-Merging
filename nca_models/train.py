@@ -25,7 +25,8 @@ from nca_sandbox.dataset import GeneratorConfig, SandboxGenerator
 
 from .data import WindowPool
 from .locality import LocalityPool, leak
-from .model import NCA, NCAConfig, load_nca, save_nca
+from .model import NCA, LinearizedNCA, NCAConfig, load_nca, save_nca
+
 
 CONTINUOUS_SLICE = slice(8, WX)     # W .. S: noise goes only on continuous channels, never on materials
 
@@ -55,6 +56,7 @@ class TrainConfig:
     support_sampling: float = 0.5       # share of windows drawn where the rules act the most
     locality: float = 0.0               # weight of the penalty outside the support (specialists only, 0 = off)
     locality_base: str = ""             # base whose update is the target outside the support
+    linearized: bool = False            # train the first-order expansion around init (needs a checkpoint)    
     size: int = 32
     val_scenes: int = 64
     val_ticks: int = 64
@@ -116,12 +118,20 @@ def evaluate(model, val, support_share=0.0, loc_val=None, locality=0.0):
     model.train()
     return out
 
-def build_model(init, model_cfg: NCAConfig, sim_params, device, seed):
-    """init: 'random' or the path of a checkpoint to fine-tune from."""
+def build_model(init, model_cfg: NCAConfig, sim_params, device, seed, linearized=False):
+    """init: 'random' or the path of a checkpoint to fine-tune from. With linearized the model is
+    expanded around init; a checkpoint that is already linearized keeps its own center, so phase 2
+    goes on around the same point as phase 1."""
     if init == "random":
+        if linearized:
+            raise ValueError("a linearized model is expanded around a checkpoint, not random weights")
         torch.manual_seed(seed)
         return NCA(model_cfg, sim_params).to(device)
     model, _ = load_nca(init, device)
+    if linearized and not isinstance(model, LinearizedNCA):
+        model = LinearizedNCA.around(model)
+    elif not linearized and isinstance(model, LinearizedNCA):
+        raise ValueError(f"{init} is linearized: continue it with linearized=True")
     return model
 
 

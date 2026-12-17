@@ -44,9 +44,10 @@ import torch
 from nca_models.calibration import collect_cells
 from nca_models.evaluate import evaluate_checkpoint, window_mean
 from nca_models.merging import (
-    MERGERS, NEEDS_CELLS, dataset_for, hp_tag, load_specialists, merge, save_merge, state, task_vectors,
+    MERGERS, NEEDS_CELLS, dataset_for, hp_tag, load_specialists, merge, merge_target, save_merge, state,
+    task_vectors,
 )
-from nca_models.model import load_nca
+from nca_models.model import LinearizedNCA, load_nca
 
 RULES = tuple(f"T{i}" for i in range(1, 9))
 KEY = ("set", "setting", "split", "steps", "n")
@@ -108,10 +109,11 @@ def same_weights(path, model):
     """True if the checkpoint on disk already holds exactly these weights."""
     if not path.exists():
         return False
-    old = torch.load(path, map_location="cpu", weights_only=False)["state_dict"]
-    new = state(model)
+    ck = torch.load(path, map_location="cpu", weights_only=False)
+    if (ck.get("linearize_at") is not None) != isinstance(model, LinearizedNCA):
+        return False
+    old, new = ck["state_dict"], state(model)
     return old.keys() == new.keys() and all(torch.equal(old[k].float().cpu(), new[k]) for k in new)
-
 
 def _mean(xs):
     xs = [x for x in xs if math.isfinite(x)]
@@ -172,6 +174,8 @@ def main(argv=None):
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--splits-dir", default="data/splits")
     ap.add_argument("--records-dir", default="results/records")
+    ap.add_argument("--network", action="store_true",
+                    help="linearized specialists: read the merged weights with the ordinary NCA")    
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args(argv)
 
@@ -180,6 +184,12 @@ def main(argv=None):
     base, base_meta = load_nca(args.base, args.device)
     specs = load_specialists(Path(args.specialists), needed, args.seed, args.which, args.device)
     taus = task_vectors(base, {r: m for r, (m, _) in specs.items()})
+    target = merge_target(base, {r: m for r, (m, _) in specs.items()}, args.network)
+    if isinstance(target, LinearizedNCA):
+        print("linearized specialists: the merges are linearized around the base (ta alpha 1 = O)")
+        if "rebasin" in args.methods:
+            raise ValueError("rebasin permutes the weights but not the center of a linearized merge: "
+                             "drop it or use --network")
     cells = None
     if any(m in NEEDS_CELLS for m in args.methods):
         cells = collect_cells(base, needed, size=base_meta["train_cfg"]["size"], device=args.device)
@@ -203,7 +213,7 @@ def main(argv=None):
 
         for method, hp in settings(args.methods, args):
             tag = hp_tag(method, hp)
-            model = merge(base, {r: taus[r] for r in rules}, method, cells=cells, **hp)
+            model = merge(target, {r: taus[r] for r in rules}, method, cells=cells, **hp)
             path = out / "merges" / f"{tag}__{ds}.pt"
             path.parent.mkdir(parents=True, exist_ok=True)
             if not same_weights(path, model):

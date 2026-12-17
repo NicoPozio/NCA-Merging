@@ -2,6 +2,10 @@
 
 The trainable parameters are exactly W1 (hidden, 80), b1, W2 (20, hidden), b2, so task vectors
 and merges can work directly on the state_dict.
+
+LinearizedNCA is the same network expanded to first order in its weights around a fixed point
+(linearized fine-tuning, Ortiz-Jimenez et al. 2023): the update is linear in the task vector, so
+summing task vectors sums the updates and the merge is the ideal merge O by construction.
 """
 
 from dataclasses import asdict, dataclass
@@ -85,6 +89,13 @@ class NCA(nn.Module):
             return z.abs()
         return z
 
+    def _act_grad(self, z):
+        if self.cfg.act == "relu":
+            return (z > 0).to(z.dtype)
+        if self.cfg.act == "abs":
+            return torch.sign(z)
+        return torch.ones_like(z)
+
     def delta(self, x):
         z = self.perceive(x).permute(0, 2, 3, 1)                       # (B, H, W, 80)
         if self.cfg.hidden > 0:
@@ -114,7 +125,53 @@ class NCA(nn.Module):
             prm.requires_grad_(which == "all" or name in ("W2", "b2"))
 
 
+class LinearizedNCA(NCA):
+    """The NCA expanded to first order in its weights around a center theta0:
+
+        delta(x; theta) = delta(x; theta0) + J(x; theta0) (theta - theta0)
+
+    The parameters hold theta as in an ordinary NCA, so the state_dict, the task vectors
+    theta - theta0 and every merge work unchanged; the center is a buffer that is not in the
+    state_dict and is saved apart, under linearize_at. With the base as center, the merge
+    base + sum_i alpha * tau_i gives delta_base + alpha * sum_i (delta_i - delta_base), which is
+    exactly the oracle O_alpha. Only delta is linear: events, clipping and border stay as in the NCA.
+    A step costs about two forward passes of the network."""
+
+    def __init__(self, cfg: NCAConfig = None, sim_params: SimParams = None, center=None):
+        super().__init__(cfg, sim_params)
+        if center is None:
+            raise ValueError("a linearized NCA needs its center, the state_dict it is expanded around")
+        for name, prm in self.named_parameters():
+            self.register_buffer(f"c_{name}", center[name].detach().clone().to(prm), persistent=False)
+
+    @classmethod
+    def around(cls, model: NCA):
+        """Linearization of model around its own weights: at the start it computes the same update."""
+        lin = cls(model.cfg, model.p, center=model.state_dict()).to(next(model.parameters()).device)
+        lin.load_state_dict(model.state_dict())
+        return lin
+
+    def center(self):
+        return {name: getattr(self, f"c_{name}").detach().cpu().clone() for name, _ in self.named_parameters()}
+
+    def delta(self, x):
+        z = self.perceive(x).permute(0, 2, 3, 1)                       # (B, H, W, 80)
+        if self.cfg.hidden == 0:
+            # without a hidden layer the network is already linear in its weights
+            out = Fn.linear(z, self.W2, self.b2)
+        else:
+            a0 = Fn.linear(z, self.c_W1, self.c_b1)
+            h0 = self._act(a0)
+            # first layer: its change only moves the hidden units through the slope at the center
+            dh = self._act_grad(a0) * Fn.linear(z, self.W1 - self.c_W1, self.b1 - self.c_b1)
+            # second layer: (W2_0 + dW2) h0 + b2 is already linear, plus W2_0 times the moved hidden units
+            out = Fn.linear(h0, self.W2, self.b2) + Fn.linear(dh, self.c_W2)
+        return out.permute(0, 3, 1, 2)
+
+
 def save_nca(path, model, **meta):
+    if isinstance(model, LinearizedNCA):
+        meta["linearize_at"] = model.center()
     torch.save({"state_dict": model.state_dict(), "model_cfg": model.cfg.to_dict(),
                 "sim_params": model.p.to_dict(), **meta}, path)
 
@@ -126,7 +183,11 @@ def sim_params_from_dict(d):
 
 def load_nca(path, device="cpu"):
     ckpt = torch.load(path, map_location=device, weights_only=False)
-    model = NCA(NCAConfig(**ckpt["model_cfg"]), sim_params_from_dict(ckpt["sim_params"])).to(device)
+    cfg, p = NCAConfig(**ckpt["model_cfg"]), sim_params_from_dict(ckpt["sim_params"])
+    if ckpt.get("linearize_at") is not None:
+        model = LinearizedNCA(cfg, p, center=ckpt["linearize_at"]).to(device)
+    else:
+        model = NCA(cfg, p).to(device)
     model.load_state_dict(ckpt["state_dict"])
     return model, ckpt
 

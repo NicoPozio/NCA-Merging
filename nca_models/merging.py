@@ -26,7 +26,7 @@ import copy
 
 import torch
 
-from .model import load_nca, save_nca
+from .model import LinearizedNCA, load_nca, save_nca
 from .permutation import match_neurons, permute
 from .regmean import merge_regmean, merge_regmean_sup
 
@@ -34,6 +34,22 @@ from .regmean import merge_regmean, merge_regmean_sup
 def state(model):
     return {k: v.detach().float().cpu().clone() for k, v in model.state_dict().items()}
 
+
+def merge_target(base, specialists, network=False):
+    """The model the merged weights go into: the base, or for specialists linearized around the
+    base the base linearized around itself, so the merge is read in the same tangent space where
+    they were trained. network=True keeps the ordinary network in both cases."""
+    lin = [r for r, m in specialists.items() if isinstance(m, LinearizedNCA)]
+    if not lin or network:
+        return base
+    if len(lin) != len(specialists):
+        raise ValueError("linearized and ordinary specialists cannot be merged together")
+    ref = state(base)
+    for r in lin:
+        c = specialists[r].center()
+        if c.keys() != ref.keys() or not all(torch.allclose(c[k].float(), ref[k], atol=1e-6) for k in ref):
+            raise ValueError(f"{r} is linearized around another point, not around this base")
+    return LinearizedNCA.around(base)
 
 def task_vectors(base, specialists):
     """{rule: {key: tau}} for {rule: model} fine-tuned from `base` (models or state dicts)."""
